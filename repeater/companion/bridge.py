@@ -26,6 +26,8 @@ from openhop_core.companion.models import MessageEvent
 
 from repeater import __version__ as repeater_version
 
+from .persistence_queue import PersistenceMessageQueue
+
 logger = logging.getLogger("RepeaterCompanionBridge")
 
 # How long stop() lets queued history rows be written: inside the daemon's 5 s
@@ -115,6 +117,8 @@ class RepeaterCompanionBridge(CompanionBridge):
             radio_settings_getter=radio_settings_getter,
             max_tx_power_getter=max_tx_power_getter,
         )
+        if sqlite_handler is not None:
+            self.message_queue = PersistenceMessageQueue(offline_queue_size)
         # The companion CLI's `ver` names the openHop software; add the repeater
         # ahead of the core. An older core has no companion CLI to tell.
         add_version = getattr(getattr(self, "cli", None), "add_software_version", None)

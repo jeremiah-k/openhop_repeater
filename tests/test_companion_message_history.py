@@ -30,6 +30,7 @@ from openhop_core.companion.models import (
     ChannelMessageEvent,
     Contact,
     MessageEvent,
+    QueuedMessage,
 )
 
 from repeater.companion.bridge import RepeaterCompanionBridge
@@ -91,10 +92,23 @@ def _frame_dm(txt_type=0):
     return header + _PEER_KEY[:6] + b"hi"
 
 
+class _AttachedWriter:
+    """A live attached transport double for the sync retirement path."""
+
+    def is_closing(self):
+        return False
+
+    def close(self):
+        return None
+
+
 def _frame_server(db, bridge):
     fs = CompanionFrameServer.__new__(CompanionFrameServer)
     fs.sqlite_handler = db
-    fs._pending_message_writes = set()
+    fs._message_lock = asyncio.Lock()
+    fs._client_attach_lock = asyncio.Lock()
+    fs._write_queue = asyncio.Queue()
+    fs._client_writer = _AttachedWriter()
     fs.companion_hash = _HASH
     fs.bridge = bridge
     fs._app_target_ver = 3
@@ -104,8 +118,13 @@ def _frame_server(db, bridge):
         CMD_SEND_CHANNEL_TXT_MSG: fs._cmd_send_channel_txt_msg,
     }
     fs.frames = []
-    fs._write_frame = lambda data: fs.frames.append(bytes(data))
-    fs._enqueue_frame = fs.frames.append
+
+    def _capture(data):
+        fs.frames.append(bytes(data))
+        return True  # admission succeeds; None would roll the entry back
+
+    fs._write_frame = _capture
+    fs._enqueue_frame = _capture
     return fs
 
 
@@ -114,8 +133,21 @@ async def test_a_frame_sync_does_not_remove_history(db):
     bridge = _bridge(db)
     fs = _frame_server(db, bridge)
     bridge.on_message_event(fs._on_message_event)
+    # The persistence hook runs only for an admitted, numbered queue entry;
+    # a raw event without one is refused as an unnumbered persistence event.
+    entry = QueuedMessage(
+        sender_key=b"\x11" * 32, timestamp=1, text="hello", path_len=0
+    )
+    bridge.message_queue.push(entry)
     event = MessageEvent(
-        b"\x11" * 32, "hello", 1, 0, sender_prefix=b"\xaa\xbb\xcc\xdd", packet_hash="p1"
+        b"\x11" * 32,
+        "hello",
+        1,
+        0,
+        sender_prefix=b"\xaa\xbb\xcc\xdd",
+        packet_hash="p1",
+        queue_entry=entry,
+        arrival_seq=entry.arrival_seq,
     )
     await bridge._fire_callbacks("message_event", event)
 

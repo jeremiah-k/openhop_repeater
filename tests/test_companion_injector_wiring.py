@@ -7,7 +7,7 @@ companion its own transmission back. Nothing else asserts the binding, so it
 is pinned here for both the config-load path and the hot-add path.
 """
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -62,7 +62,13 @@ def _assert_injector_bound(daemon, expected_hash: str) -> None:
 async def test_companion_bridge_injector_is_bound_to_its_own_origin_hash():
     daemon = _daemon(companions=({"name": "loaded", "identity_key": LOADED_KEY},))
 
-    with patch.object(CompanionFrameServer, "start", AsyncMock()):
+    starting: list[str] = []
+
+    async def start(server):
+        assert server.bridge not in daemon.companion_bridges.values()
+        starting.append(server.companion_hash)
+
+    with patch.object(CompanionFrameServer, "start", start):
         await daemon._load_companion_identities()
 
         assert len(daemon.companion_bridges) == 1
@@ -74,6 +80,31 @@ async def test_companion_bridge_injector_is_bound_to_its_own_origin_hash():
             {"name": "hot", "identity_key": HOT_ADDED_KEY, "settings": {"tcp_port": 5001}}
         )
 
+    assert starting == [_expected_hash(LOADED_KEY), _expected_hash(HOT_ADDED_KEY)]
     assert len(daemon.companion_bridges) == 2
     _assert_injector_bound(daemon, _expected_hash(LOADED_KEY))
     _assert_injector_bound(daemon, _expected_hash(HOT_ADDED_KEY))
+
+
+@pytest.mark.asyncio
+async def test_hot_add_does_not_publish_after_shutdown():
+    daemon = _daemon()
+    stopped = []
+
+    async def start(server):
+        daemon._shutdown_started = True
+
+    async def stop(server):
+        stopped.append(server)
+
+    with (
+        patch.object(CompanionFrameServer, "start", start),
+        patch.object(CompanionFrameServer, "stop", stop),
+    ):
+        with pytest.raises(RuntimeError, match="publish a companion during shutdown"):
+            await daemon.add_companion_from_config(
+                {"name": "hot", "identity_key": HOT_ADDED_KEY, "settings": {"tcp_port": 5001}}
+            )
+    assert len(stopped) == 1
+    assert not daemon.companion_bridges
+    assert not daemon.companion_frame_servers

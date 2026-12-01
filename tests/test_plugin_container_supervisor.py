@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import signal
 import subprocess
+import sys
 from pathlib import Path
 
 from repeater.plugins.container_supervisor import ContainerSupervisor, plugin_manager_enabled
@@ -62,7 +63,8 @@ def test_supervisor_restarts_failed_manager_and_stops_it_with_repeater():
 
     def signal_group(process, signum):
         signalled.append((process.pid, signum))
-        process.returncode = -signum
+        if process.returncode is None:
+            process.returncode = -signum
 
     supervisor = ContainerSupervisor(
         "/tmp/config.yaml",
@@ -76,9 +78,9 @@ def test_supervisor_restarts_failed_manager_and_stops_it_with_repeater():
 
     assert supervisor.run() == 0
     assert [command for command, _kwargs in commands] == [
-        ["python3", "-m", "repeater.plugins", "--config", "/tmp/config.yaml"],
-        ["python3", "-m", "repeater.main", "--config", "/tmp/config.yaml"],
-        ["python3", "-m", "repeater.plugins", "--config", "/tmp/config.yaml"],
+        [sys.executable, "-m", "repeater.plugins", "--config", "/tmp/config.yaml"],
+        [sys.executable, "-m", "repeater.main", "--config", "/tmp/config.yaml"],
+        [sys.executable, "-m", "repeater.plugins", "--config", "/tmp/config.yaml"],
     ]
     assert all(kwargs["start_new_session"] is True for _command, kwargs in commands)
     assert (101, signal.SIGTERM) in signalled
@@ -103,3 +105,119 @@ def test_shutdown_signal_is_forwarded_to_both_process_groups():
     supervisor.request_shutdown(signal.SIGTERM)
 
     assert signalled == [(302, signal.SIGTERM), (301, signal.SIGTERM)]
+
+
+def test_repeater_spawn_failure_retires_started_manager():
+    import pytest
+
+    manager = FakeProcess(301, [None])
+    signalled = []
+
+    def popen(command, **kwargs):
+        if command[2] == "repeater.plugins":
+            return manager
+        raise OSError("cannot start repeater")
+
+    def signal_group(process, signum):
+        signalled.append((process.pid, signum))
+        process.returncode = -signum
+
+    supervisor = ContainerSupervisor(
+        "/tmp/config.yaml",
+        manager_enabled=True,
+        popen_factory=popen,
+        signal_process_group=signal_group,
+        stop_plugins_first=True,
+    )
+    with pytest.raises(OSError, match="cannot start repeater"):
+        supervisor.run()
+    assert signalled == [(manager.pid, signal.SIGTERM)]
+    assert manager.wait_calls
+
+
+def test_shutdown_inside_manager_spawn_never_starts_repeater():
+    manager = FakeProcess(301, [None])
+    commands = []
+    signalled = []
+
+    def popen(command, **kwargs):
+        commands.append(command[2])
+        supervisor.request_shutdown()
+        return manager
+
+    def signal_group(process, signum):
+        signalled.append((process.pid, signum))
+        process.returncode = -signum
+
+    supervisor = ContainerSupervisor(
+        "/tmp/config.yaml",
+        manager_enabled=True,
+        popen_factory=popen,
+        signal_process_group=signal_group,
+    )
+    assert supervisor.run() == 128 + signal.SIGTERM
+    assert commands == ["repeater.plugins"]
+    assert signalled == [(manager.pid, signal.SIGTERM)]
+
+
+def test_clean_repeater_exit_does_not_hide_failed_ordered_manager_drain():
+    manager = FakeProcess(301, [None])
+    repeater = FakeProcess(302, [0])
+    processes = iter([manager, repeater])
+
+    def signal_group(process, signum):
+        if process is manager:
+            process.returncode = 1
+
+    supervisor = ContainerSupervisor(
+        "/tmp/config.yaml",
+        manager_enabled=True,
+        popen_factory=lambda *a, **k: next(processes),
+        signal_process_group=signal_group,
+        stop_plugins_first=True,
+    )
+    assert supervisor.run() == 1
+
+
+def test_ordered_shutdown_kills_manager_descendants_before_stopping_repeater():
+    manager = FakeProcess(301, [])
+    repeater = FakeProcess(302, [0])
+    processes = iter([manager, repeater])
+    signalled = []
+
+    def signal_group(process, signum):
+        signalled.append((process.pid, signum))
+        if process is manager and signum == signal.SIGTERM:
+            process.returncode = 0
+
+    supervisor = ContainerSupervisor(
+        "/tmp/config.yaml",
+        manager_enabled=True,
+        popen_factory=lambda *_args, **_kwargs: next(processes),
+        signal_process_group=signal_group,
+        process_group_exists=lambda process: process is manager,
+        stop_plugins_first=True,
+    )
+
+    assert supervisor.run() == 1
+    assert signalled == [
+        (manager.pid, signal.SIGTERM),
+        (manager.pid, signal.SIGKILL),
+        (repeater.pid, signal.SIGTERM),
+    ]
+
+
+def test_clean_repeater_leader_exit_does_not_hide_descendant_cleanup():
+    repeater = FakeProcess(302, [0])
+    signalled = []
+
+    supervisor = ContainerSupervisor(
+        "/tmp/config.yaml",
+        manager_enabled=False,
+        popen_factory=lambda *_args, **_kwargs: repeater,
+        signal_process_group=lambda process, signum: signalled.append(signum),
+        process_group_exists=lambda process: process is repeater,
+        stop_plugins_first=True,
+    )
+    assert supervisor.run() == 1
+    assert signalled == [signal.SIGTERM, signal.SIGKILL]

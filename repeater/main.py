@@ -127,11 +127,14 @@ class RepeaterDaemon:
         # re-scope flood replies to the region their request arrived under
         # (firmware sendFloodReply parity). Rebuilt on any transport_keys change.
         self._region_map = None
+        self._region_map_lock = threading.RLock()
+        self._companion_add_lock = asyncio.Lock()
         # Parsed once during the startup preflight; the identity loaders reuse
         # them so config parsing (and its warnings) does not run twice.
         self._room_server_specs: list[IdentitySpec] | None = None
         self._companion_specs: list[IdentitySpec] | None = None
         self._shutdown_started = False
+        self._pending_shutdown_steps: set[asyncio.Future] = set()
         self._main_task = None
         # Set by the first shutdown signal so a second one is ignored while
         # run() is still unwinding.
@@ -321,20 +324,21 @@ class RepeaterDaemon:
         the GIL, so an in-flight match keeps using the old, fully-built map.
         New bridges pick up the current instance at creation time.
         """
-        new_map = build_region_map(self.config, self._get_sqlite_handler())
-        self._region_map = new_map
-        if self.dispatcher is not None:
-            self.dispatcher.region_map = new_map
-        for bridge in list(self.companion_bridges.values()):
-            try:
-                bridge.region_map = new_map
-            except Exception:
-                logger.debug("Failed to update region map on a companion bridge", exc_info=True)
-        # After the rebind, so the default resolves against the map that is now
-        # live: this hook is exactly where the default region gains, loses or
-        # re-keys its entry.
-        self.refresh_default_flood_scope()
-        logger.info("Region map refreshed with %d served region(s)", len(new_map.regions))
+        with self._region_map_lock:
+            new_map = build_region_map(self.config, self._get_sqlite_handler())
+            self._region_map = new_map
+            if self.dispatcher is not None:
+                self.dispatcher.region_map = new_map
+            for bridge in list(self.companion_bridges.values()):
+                try:
+                    bridge.region_map = new_map
+                except Exception:
+                    logger.debug("Failed to update region map on a companion bridge", exc_info=True)
+            # After the rebind, so the default resolves against the map that is now
+            # live: this hook is exactly where the default region gains, loses or
+            # re-keys its entry.
+            self.refresh_default_flood_scope()
+            logger.info("Region map refreshed with %d served region(s)", len(new_map.regions))
 
     async def initialize(self):
 
@@ -898,6 +902,11 @@ class RepeaterDaemon:
         sqlite_handler = None
         if self.repeater_handler and self.repeater_handler.storage:
             sqlite_handler = self.repeater_handler.storage.sqlite_handler
+        if (
+            not sqlite_handler
+            and getattr(self.repeater_handler, "storage_initialization_failed", False) is True
+        ):
+            raise RuntimeError("Cannot start configured companions: storage initialization failed")
         if not sqlite_handler:
             logger.warning(
                 "Companion persistence disabled: no storage (contacts/channels will not survive restart or disconnect)"
@@ -985,15 +994,6 @@ class RepeaterDaemon:
                 # its own flood replies to the region the request arrived under.
                 bridge.region_map = self._region_map
 
-                # Feed this bridge every pre-dedup copy of a flood reply so its
-                # return-path teacher can pick the best-received route rather than
-                # the first-arrived one. The router hands a bridge only the first
-                # copy (later ones are dropped by the engine's seen-table) and the
-                # pre-dedup firehose lives on the dispatcher, which the bridge does
-                # not own -- so the host has to wire it.
-                if self.dispatcher:
-                    self.dispatcher.add_raw_packet_subscriber(bridge.note_flood_copy)
-
                 # Restore persisted state (contacts/channels/messages) from SQLite.
                 # Raises CompanionStateLoadError instead of continuing with an
                 # empty store when persisted rows exist but cannot be loaded.
@@ -1007,8 +1007,6 @@ class RepeaterDaemon:
 
                 if bridge.get_channel(0) is None:
                     bridge.set_channel(0, "Public", DEFAULT_PUBLIC_CHANNEL_SECRET)
-
-                self.companion_bridges[companion_hash] = bridge
 
                 frame_server = CompanionFrameServer(
                     bridge=bridge,
@@ -1026,20 +1024,20 @@ class RepeaterDaemon:
                     ),
                 )
                 await frame_server.start()
-                self.companion_frame_servers.append(frame_server)
-
+                if self._shutdown_started or self._stop_requested:
+                    await frame_server.stop()
+                    raise RuntimeError("Cannot publish a companion during shutdown")
                 if not self.identity_manager.register_identity(
                     name=name,
                     identity=identity,
                     config=comp_config,
                     identity_type="companion",
                 ):
-                    # The complete set was prevalidated above.  A failure here
-                    # signals a concurrent/configuration error and must not be
-                    # silently treated as a running companion.
+                    await frame_server.stop()
                     raise IdentityConfigurationError(
                         f"Failed to register companion identity '{name}'"
                     )
+                self._publish_companion(companion_hash, bridge, frame_server)
 
                 limits = format_companion_bridge_limits(bridge_kwargs)
                 logger.info(
@@ -1130,7 +1128,26 @@ class RepeaterDaemon:
             channel_count,
         )
 
+    def _publish_companion(self, companion_hash, bridge, frame_server) -> None:
+        # Region refresh runs on storage worker threads. Publish the bridge
+        # against the current map under the same lock as refresh.
+        with self._region_map_lock:
+            bridge.region_map = self._region_map
+            self.companion_bridges[companion_hash] = bridge
+            self.companion_frame_servers.append(frame_server)
+        # Subscribe only a successfully published bridge. A failed startup
+        # must not leave an orphaned pre-dedup packet subscriber.
+        if self.dispatcher:
+            self.dispatcher.add_raw_packet_subscriber(bridge.note_flood_copy)
+
     async def add_companion_from_config(self, comp_config: dict) -> None:
+        """Serialize hot-add validation, startup and publication."""
+        async with self._companion_add_lock:
+            if self._shutdown_started or self._stop_requested:
+                raise RuntimeError("Cannot add a companion during shutdown")
+            await self._add_companion_from_config(comp_config)
+
+    async def _add_companion_from_config(self, comp_config: dict) -> None:
         """
         Load a single companion from config and register it (hot-reload).
         Creates RepeaterCompanionBridge, CompanionFrameServer, starts the server,
@@ -1163,6 +1180,8 @@ class RepeaterDaemon:
                 f"Companion '{name}' identity_key must be 32 bytes (hex) or 64 bytes (MeshCore firmware key)"
             )
 
+        if self.identity_manager is None:
+            raise RuntimeError("Identity manager must be initialized before adding a companion")
         # Already registered?
         if name in self.identity_manager.named_identities:
             raise ValueError(f"Companion '{name}' is already registered")
@@ -1172,8 +1191,6 @@ class RepeaterDaemon:
         companion_hash = pubkey[0]
         companion_hash_str = f"0x{companion_hash:02x}"
 
-        if self.identity_manager is None:
-            raise RuntimeError("Identity manager must be initialized before adding a companion")
         registration_error = self.identity_manager.registration_error(name, identity, "companion")
         if registration_error:
             raise ValueError(f"Cannot add companion: {registration_error}")
@@ -1184,6 +1201,12 @@ class RepeaterDaemon:
         sqlite_handler = None
         if self.repeater_handler and self.repeater_handler.storage:
             sqlite_handler = self.repeater_handler.storage.sqlite_handler
+
+        if (
+            not sqlite_handler
+            and getattr(self.repeater_handler, "storage_initialization_failed", False) is True
+        ):
+            raise RuntimeError("Cannot add companion: storage initialization failed")
 
         radio_config = (
             self.repeater_handler.radio_config
@@ -1234,15 +1257,6 @@ class RepeaterDaemon:
         # re-scopes its flood replies to the region the request arrived under.
         bridge.region_map = self._region_map
 
-        # Feed this bridge every pre-dedup copy of a flood reply so its
-        # return-path teacher can pick the best-received route rather than
-        # the first-arrived one. The router hands a bridge only the first
-        # copy (later ones are dropped by the engine's seen-table) and the
-        # pre-dedup firehose lives on the dispatcher, which the bridge does
-        # not own -- so the host has to wire it.
-        if self.dispatcher:
-            self.dispatcher.add_raw_packet_subscriber(bridge.note_flood_copy)
-
         # Restore persisted state; raises CompanionStateLoadError when persisted
         # rows exist but cannot be loaded (hot-reload callers surface the error).
         if sqlite_handler:
@@ -1250,8 +1264,6 @@ class RepeaterDaemon:
 
         if bridge.get_channel(0) is None:
             bridge.set_channel(0, "Public", DEFAULT_PUBLIC_CHANNEL_SECRET)
-
-        self.companion_bridges[companion_hash] = bridge
 
         frame_server = CompanionFrameServer(
             bridge=bridge,
@@ -1269,15 +1281,18 @@ class RepeaterDaemon:
             ),
         )
         await frame_server.start()
-        self.companion_frame_servers.append(frame_server)
-
+        if self._shutdown_started or self._stop_requested:
+            await frame_server.stop()
+            raise RuntimeError("Cannot publish a companion during shutdown")
         if not self.identity_manager.register_identity(
             name=name,
             identity=identity,
             config=comp_config,
             identity_type="companion",
         ):
+            await frame_server.stop()
             raise IdentityConfigurationError(f"Failed to register companion identity '{name}'")
+        self._publish_companion(companion_hash, bridge, frame_server)
 
         limits = format_companion_bridge_limits(bridge_kwargs)
         logger.info(
@@ -1997,15 +2012,34 @@ class RepeaterDaemon:
     # single library thread that never returns hangs SIGTERM forever.
     SHUTDOWN_EXIT_GRACE_S = 5.0
 
+    def _observe_shutdown_step(self, task) -> None:
+        self._pending_shutdown_steps.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            logger.warning("Timed-out shutdown cleanup later failed: %s", task.exception())
+
+    def _cancel_shutdown_step(self, task: asyncio.Future) -> None:
+        # Keep the task alive and retrieve its result even if its SQLite
+        # worker has to finish after the caller moves on.
+        self._pending_shutdown_steps.add(task)
+        task.add_done_callback(self._observe_shutdown_step)
+        task.cancel()
+
     async def _shutdown_step(self, name: str, awaitable, timeout: float = None) -> None:
         """Await one shutdown step, bounded and logged; never raise."""
+        task = asyncio.ensure_future(awaitable)
         try:
-            await asyncio.wait_for(
-                awaitable, timeout=self.SHUTDOWN_STEP_TIMEOUT_S if timeout is None else timeout
+            done, _ = await asyncio.wait(
+                {task}, timeout=self.SHUTDOWN_STEP_TIMEOUT_S if timeout is None else timeout
             )
+            if not done:
+                self._cancel_shutdown_step(task)
+                raise asyncio.TimeoutError
+            task.result()
         except asyncio.TimeoutError:
             logger.warning("Shutdown step '%s' timed out; continuing", name)
         except asyncio.CancelledError:
+            if task not in self._pending_shutdown_steps:
+                self._cancel_shutdown_step(task)
             logger.warning("Shutdown step '%s' was cancelled; continuing", name)
         except Exception as e:
             logger.warning("Shutdown step '%s' failed: %s", name, e)
@@ -2046,10 +2080,7 @@ class RepeaterDaemon:
 
         # Stop the neighbours publication loop.
         if self.neighbors_publisher:
-            try:
-                await self.neighbors_publisher.stop()
-            except Exception as e:
-                logger.warning(f"Error stopping neighbors publisher: {e}")
+            await self._shutdown_step("neighbors publisher", self.neighbors_publisher.stop())
 
         # Stop Glass inform loop
         if self.glass_handler:
@@ -2233,23 +2264,8 @@ class RepeaterDaemon:
             except asyncio.CancelledError:
                 logger.info("Dispatcher loop cancelled for shutdown")
             except KeyboardInterrupt:
+                # Use the same bounded teardown path for every stop reason.
                 logger.info("Shutting down...")
-                for frame_server in getattr(self, "companion_frame_servers", []):
-                    try:
-                        await frame_server.stop()
-                    except Exception as e:
-                        logger.debug(f"Companion frame server stop: {e}")
-                if hasattr(self, "companion_bridges"):
-                    for bridge in self.companion_bridges.values():
-                        if hasattr(bridge, "stop"):
-                            try:
-                                await bridge.stop()
-                            except Exception as e:
-                                logger.debug(f"Companion bridge stop: {e}")
-                if self.router:
-                    await self.router.stop()
-                if self.http_server:
-                    self.http_server.stop()
         finally:
             await self._shutdown()
 

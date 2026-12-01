@@ -96,6 +96,14 @@ runtime/storage subtrees (`venv`, `data`, `logs`, `releases`, `current`) are
 rejected. Existing plugins using these invalid layouts must be repackaged;
 serving the whole release directory is intentionally no longer supported.
 
+### Runtime observations
+
+Plugin runtime observations must be UTF-8 JSON objects in regular, non-symlink
+files no larger than 64 KiB. Every directory component must also be non-symlink.
+Only finite JSON numbers are accepted. The management API owns this read
+budget; it does not read FIFOs or arbitrary target files. Missing runtime
+observations are allowed.
+
 ## Plugin manager service
 
 Native installs:

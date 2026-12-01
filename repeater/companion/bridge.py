@@ -16,6 +16,8 @@ from typing import Any, Callable, Optional
 
 from openhop_core.companion import CompanionBridge
 
+from .persistence_queue import PersistenceMessageQueue
+
 logger = logging.getLogger("RepeaterCompanionBridge")
 
 
@@ -93,6 +95,8 @@ class RepeaterCompanionBridge(CompanionBridge):
             radio_settings_getter=radio_settings_getter,
             max_tx_power_getter=max_tx_power_getter,
         )
+        if sqlite_handler is not None:
+            self.message_queue = PersistenceMessageQueue(offline_queue_size)
 
     def _save_prefs(self) -> None:
         """Persist full NodePrefs as JSON to SQLite."""

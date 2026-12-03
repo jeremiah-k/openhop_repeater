@@ -34,6 +34,8 @@ class _Bridge:
 
 def _server(handler: SQLiteHandler, bridge: _Bridge) -> CompanionFrameServer:
     fs = CompanionFrameServer.__new__(CompanionFrameServer)
+    fs._message_lock = asyncio.Lock()
+    fs._client_attach_lock = asyncio.Lock()
     fs.sqlite_handler = handler
     fs.companion_hash = _HASH
     fs.bridge = bridge
@@ -90,30 +92,24 @@ class _Gate:
     """
 
     def __init__(self):
-        self.releases: list[asyncio.Event] = []
+        self.entered: asyncio.Queue[int] = asyncio.Queue()
+        self.releases = (asyncio.Event(), asyncio.Event())
+        self.calls = 0
 
     async def to_thread(self, func, /, *args, **kwargs):
-        rel = asyncio.Event()
-        self.releases.append(rel)
-        await rel.wait()
+        index = self.calls
+        self.calls += 1
+        self.entered.put_nowait(index)
+        await self.releases[index].wait()
         return func(*args, **kwargs)
 
-    async def release(self, idx: int) -> None:
-        self.releases[idx].set()
-        # Let the resumed coroutine run its synchronous remove/pop tail.
-        for _ in range(3):
-            await asyncio.sleep(0)
-
-
-async def _settle() -> None:
-    """Yield enough for a freshly created task to reach its ``to_thread`` gate."""
-    for _ in range(4):
-        await asyncio.sleep(0)
+    def release_all(self) -> None:
+        for event in self.releases:
+            event.set()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("order", ["a_first", "b_first"])
-async def test_interleaved_persist_no_dup_no_loss(tmp_path, order):
+async def test_interleaved_persist_no_dup_no_loss(tmp_path):
     """Two receive tasks persist concurrently; regardless of completion order the
     older message ends up only in SQLite and the newer only in memory."""
     handler = SQLiteHandler(tmp_path)
@@ -125,23 +121,31 @@ async def test_interleaved_persist_no_dup_no_loss(tmp_path, order):
     entry_new, dict_new = _msg("newer", b"\x22", "DUP-HASH")
 
     gate = _Gate()
+    sibling_started = asyncio.Event()
+
+    async def persist_sibling():
+        sibling_started.set()
+        return await fs._persist_companion_message(dict_new, entry_new)
+
     with patch(_TO_THREAD, gate.to_thread):
         # Task A: base_events pushed the older entry, then fired persist.
         bridge.message_queue.push(entry_old)
         task_a = asyncio.create_task(fs._persist_companion_message(dict_old, entry_old))
-        await _settle()
-        # Task B (sibling): a newer message pushed during A's SQLite write.
-        bridge.message_queue.push(entry_new)
-        task_b = asyncio.create_task(fs._persist_companion_message(dict_new, entry_new))
-        await _settle()
-
-        if order == "a_first":
-            await gate.release(0)
-            await gate.release(1)
-        else:
-            await gate.release(1)
-            await gate.release(0)
-        await asyncio.gather(task_a, task_b)
+        tasks = [task_a]
+        try:
+            assert await asyncio.wait_for(gate.entered.get(), 5) == 0
+            # A newer message is pushed during A's SQLite write.
+            bridge.message_queue.push(entry_new)
+            tasks.append(asyncio.create_task(persist_sibling()))
+            await asyncio.wait_for(sibling_started.wait(), 5)
+            assert gate.calls == 1
+            gate.releases[0].set()
+            assert await asyncio.wait_for(gate.entered.get(), 5) == 1
+            gate.releases[1].set()
+            await asyncio.gather(*tasks)
+        finally:
+            gate.release_all()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     memory = _memory_texts(bridge.message_queue)
     persisted = _persisted_texts(handler)
@@ -185,20 +189,32 @@ async def test_cancelled_sibling_entry_survives_other_persist(tmp_path):
     entry2, dict2 = _msg("msg2", b"\x22", "HASH-2")
 
     gate = _Gate()
+    sibling_started = asyncio.Event()
+
+    async def persist_sibling():
+        sibling_started.set()
+        return await fs._persist_companion_message(dict2, entry2)
+
     with patch(_TO_THREAD, gate.to_thread):
         bridge.message_queue.push(entry1)
         task_a = asyncio.create_task(fs._persist_companion_message(dict1, entry1))
-        await _settle()
-        # Sibling pushed its entry, then its persist task is cancelled mid-write.
-        bridge.message_queue.push(entry2)
-        task_b = asyncio.create_task(fs._persist_companion_message(dict2, entry2))
-        await _settle()
-        task_b.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task_b
-        # Task A now finishes its persist.
-        await gate.release(0)
-        await task_a
+        tasks = [task_a]
+        try:
+            assert await asyncio.wait_for(gate.entered.get(), 5) == 0
+            # Cancel the sibling while its pushed entry waits for the lock.
+            bridge.message_queue.push(entry2)
+            task_b = asyncio.create_task(persist_sibling())
+            tasks.append(task_b)
+            await asyncio.wait_for(sibling_started.wait(), 5)
+            assert gate.calls == 1
+            task_b.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task_b
+            gate.releases[0].set()
+            await task_a
+        finally:
+            gate.release_all()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     memory = _memory_texts(bridge.message_queue)
     assert "msg2" in memory  # cancelled sibling's message retained

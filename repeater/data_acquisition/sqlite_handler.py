@@ -13,6 +13,15 @@ logger = logging.getLogger("SQLiteHandler")
 
 
 class SQLiteHandler:
+    # The busy handler armed on every new connection and restored on a cached
+    # connection after a bounded (`busy_timeout_ms`) call ran on it.
+    _DEFAULT_BUSY_TIMEOUT_MS = 5000
+    _RETIREMENT_COLUMNS = (
+        "id, companion_hash, sender_key, txt_type, timestamp, text, is_channel, "
+        "channel_idx, path_len, sender_prefix, snr, rssi, channel_data_type, "
+        "channel_data_payload, packet_hash, created_at, arrival_seq"
+    )
+
     def __init__(self, storage_dir: Path):
         self.storage_dir = storage_dir
         self.sqlite_path = self.storage_dir / "repeater.db"
@@ -42,10 +51,31 @@ class SQLiteHandler:
         # executor and one for the event-loop / HTTP threads), eliminating
         # repeated setup overhead while maintaining correct isolation.
         self._local = threading.local()
-        self._init_database()
-        self._run_migrations()
+        deadline = time.monotonic() + 15.0
+        self._schema_deadline = deadline
+        try:
+            while True:
+                try:
+                    self._init_database()
+                    self._run_migrations()
+                    break
+                except RuntimeError as exc:
+                    cause = exc.__cause__
+                    remaining = deadline - time.monotonic()
+                    if (
+                        not isinstance(cause, sqlite3.OperationalError)
+                        or not any(word in str(cause).lower() for word in ("locked", "busy"))
+                        or remaining <= 0
+                    ):
+                        raise
+                    logger.warning("Database schema busy; retrying initialization")
+                    time.sleep(min(0.25, remaining))
+                    if time.monotonic() >= deadline:
+                        raise
+        finally:
+            self._schema_deadline = None
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self, busy_timeout_ms: Optional[int] = None) -> sqlite3.Connection:
         """Return a persistent thread-local SQLite connection.
 
         The first call from a given thread opens the connection and configures
@@ -70,14 +100,47 @@ class SQLiteHandler:
           'database is locked'.  5 s of automatic retry eliminates transient
           contention errors when the write executor and the HTTP thread
           briefly compete for the WAL write lock.
+
+        ``busy_timeout_ms`` bounds the busy handler for the call that asks for
+        it.  The bound is applied to the thread's cached connection and the
+        5 s default is restored on that connection's next unbounded call, so a
+        short bound can never leak into later operations.  The companion
+        queue's frame-server paths pass a short bound so a locked store
+        degrades within a moment instead of stalling a sync or a persist for
+        the default 5 s; calls on one thread are serial, so the bound cannot
+        leak into a concurrent caller.
         """
+        # Schema startup retries share one contention budget, including the
+        # first PRAGMAs and a fresh connection's busy handler.
+        if (deadline := getattr(self, "_schema_deadline", None)) is not None:
+            remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+            requested = (
+                self._DEFAULT_BUSY_TIMEOUT_MS if busy_timeout_ms is None else busy_timeout_ms
+            )
+            busy_timeout_ms = min(requested, remaining_ms)
         conn = getattr(self._local, "conn", None)
         if conn is None:
-            conn = sqlite3.connect(str(self.sqlite_path))
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA busy_timeout=5000")
+            effective = (
+                self._DEFAULT_BUSY_TIMEOUT_MS if busy_timeout_ms is None else int(busy_timeout_ms)
+            )
+            conn = sqlite3.connect(str(self.sqlite_path), timeout=effective / 1000)
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+            except BaseException:
+                conn.close()
+                raise
             self._local.conn = conn
+            self._local.busy_timeout_ms = effective
+        timeout = None if busy_timeout_ms is None else int(busy_timeout_ms)
+        if timeout is not None and timeout != self._local.busy_timeout_ms:
+            conn.execute(f"PRAGMA busy_timeout={timeout}")
+            self._local.busy_timeout_ms = timeout
+        elif timeout is None and self._local.busy_timeout_ms != self._DEFAULT_BUSY_TIMEOUT_MS:
+            # A previous call left a short override on this cached connection;
+            # restore the default so it cannot leak into unbounded operations.
+            conn.execute(f"PRAGMA busy_timeout={self._DEFAULT_BUSY_TIMEOUT_MS}")
+            self._local.busy_timeout_ms = self._DEFAULT_BUSY_TIMEOUT_MS
         return conn
 
     def _invalidate_hot_caches(self) -> None:
@@ -301,12 +364,13 @@ class SQLiteHandler:
                 logger.info(f"SQLite database initialized: {self.sqlite_path}")
 
         except Exception as e:
-            logger.error(f"Failed to initialize SQLite: {e}")
+            raise RuntimeError("Database initialization did not complete") from e
 
     def _run_migrations(self):
-        """Run database migrations"""
+        """Run database migrations under one serialized schema transaction."""
         try:
             with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
                 # Create migrations table if it doesn't exist
                 conn.execute(
                     """
@@ -818,10 +882,65 @@ class SQLiteHandler:
                     )
                     logger.info(f"Migration '{migration_name}' applied successfully")
 
+                # Migration 17: Arrival sequence for companion queued messages.
+                #
+                # Sync merges the in-memory offline queue and the persisted rows
+                # by this number, so a newer in-memory message cannot overtake
+                # an older persisted one. Existing rows are backfilled with
+                # their id, which already is their arrival order; rows written
+                # later without a number fall back to that same row order when
+                # read.
+                migration_name = "add_arrival_seq_to_companion_messages"
+                existing = conn.execute(
+                    "SELECT migration_name FROM migrations WHERE migration_name = ?",
+                    (migration_name,),
+                ).fetchone()
+                if not existing:
+                    cursor = conn.execute("PRAGMA table_info(companion_messages)")
+                    columns = [column[1] for column in cursor.fetchall()]
+
+                    if "arrival_seq" not in columns:
+                        conn.execute(
+                            "ALTER TABLE companion_messages ADD COLUMN arrival_seq INTEGER"
+                        )
+                        logger.info("Added arrival_seq column to companion_messages table")
+
+                    conn.execute(
+                        "UPDATE companion_messages SET arrival_seq = id WHERE arrival_seq IS NULL"
+                    )
+                    conn.execute(
+                        "INSERT INTO migrations (migration_name, applied_at) VALUES (?, ?)",
+                        (migration_name, time.time()),
+                    )
+                    logger.info(f"Migration '{migration_name}' applied successfully")
+
+                # A staged retirement is kept in the same database transaction
+                # as removal from the live queue. It survives a process crash
+                # before a rollback can be written or retirement finalized.
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS companion_retirements AS "  # nosec B608
+                    f"SELECT {self._RETIREMENT_COLUMNS} FROM companion_messages WHERE 0"
+                )
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_companion_retirement_id "
+                    "ON companion_retirements(id)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_companion_retirement_hash "
+                    "ON companion_retirements(companion_hash, packet_hash)"
+                )
+
+                # Migration 18: index the effective ordering key, including
+                # pre-migration rows which do not carry an admission number.
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_companion_messages_effective_arrival "
+                    "ON companion_messages(companion_hash, COALESCE(arrival_seq, id))"
+                )
+                conn.execute("DROP INDEX IF EXISTS idx_companion_messages_arrival")
                 conn.commit()
 
         except Exception as e:
-            logger.error(f"Failed to run migrations: {e}")
+            raise RuntimeError("Database migrations did not complete") from e
 
     # Neighbour scope methods
     def get_neighbor_scopes(self) -> dict:
@@ -4161,7 +4280,14 @@ class SQLiteHandler:
             return None
 
     def companion_push_message(
-        self, companion_hash: str, msg: Dict, max_messages: Optional[int] = None
+        self,
+        companion_hash: str,
+        msg: Dict,
+        max_messages: Optional[int] = None,
+        arrival_seq: Optional[int] = None,
+        busy_timeout_ms: Optional[int] = None,
+        *,
+        duplicate_is_retained: bool = False,
     ) -> bool:
         """Append a message to the companion's queue.
 
@@ -4175,8 +4301,26 @@ class SQLiteHandler:
         retained direct message. The insert and any eviction share one
         transaction.
 
+        ``arrival_seq`` is the arrival number the frame server assigned to the
+        message, stored so sync can merge both queues in arrival order. Rows
+        written without one receive a number above the retained backlog.
+        Historical NULL values still use their row IDs on read.
+
         Returns True if the message is retained, False if it is a duplicate or
-        the protected queue cannot make room for it.
+        the protected queue cannot make room for it. Ownership-transfer callers
+        may opt in to treating a positively identified durable duplicate as
+        retained; other callers keep the original insertion-result contract.
+        A duplicate is positively identified only when the retained row
+        matches the key and every message-identity column this push would
+        have written: sender_key, txt_type, timestamp, text, is_channel,
+        channel_idx, sender_prefix, channel_data_type and channel_data_payload.
+        Direct messages also compare path_len; a channel flood can arrive
+        along a different path without changing the packet identity.
+        The per-arrival columns (created_at,
+        arrival_seq) and the per-reception radio metadata (snr, rssi) are
+        excluded, so a true redelivery confirms regardless of the link it
+        was heard on, while a distinct message sharing only the packet hash
+        is not reported retained.
         """
         try:
             if max_messages is not None and max_messages <= 0:
@@ -4188,39 +4332,89 @@ class SQLiteHandler:
             sender_prefix = msg.get("sender_prefix", b"")
             if not isinstance(sender_prefix, str):
                 sender_prefix = bytes(sender_prefix or b"").hex()
-            with self._connect() as conn:
+            txt_type = msg.get("txt_type", 0)
+            timestamp = msg.get("timestamp", 0)
+            text = msg.get("text", "")
+            is_channel = int(msg.get("is_channel", False))
+            channel_idx = msg.get("channel_idx", 0)
+            path_len = msg.get("path_len", 0)
+            snr = float(msg.get("snr") or 0.0)
+            rssi = int(msg.get("rssi") or 0)
+            channel_data_type = int(msg.get("channel_data_type") or 0)
+            channel_data_payload = bytes(msg.get("channel_data_payload") or b"")
+            # The coerced values below are the single source of truth for
+            # what this push writes: the insert binds the whole tuple, and
+            # the duplicate confirmation re-binds the same locals for the
+            # identity columns, so the two statements cannot disagree.
+            values = (
+                companion_hash,
+                sender_key,
+                txt_type,
+                timestamp,
+                text,
+                is_channel,
+                channel_idx,
+                path_len,
+                sender_prefix,
+                snr,
+                rssi,
+                channel_data_type,
+                channel_data_payload,
+                packet_hash,
+                time.time(),
+                arrival_seq,
+            )
+            with self._connect(busy_timeout_ms) as conn:
+                # A staged row owns its dedup key until retirement commits or
+                # recovery restores it. Serialize the check with insertion.
+                conn.execute("BEGIN IMMEDIATE")
+                if (
+                    packet_hash is not None
+                    and conn.execute(
+                        "SELECT 1 FROM companion_retirements "
+                        "WHERE companion_hash = ? AND packet_hash = ?",
+                        (companion_hash, packet_hash),
+                    ).fetchone()
+                ):
+                    return False
                 conn.execute("SAVEPOINT companion_message_push")
                 cursor = conn.execute(
                     """
                     INSERT OR IGNORE INTO companion_messages
                     (companion_hash, sender_key, txt_type, timestamp, text,
                      is_channel, channel_idx, path_len, sender_prefix, snr, rssi,
-                     channel_data_type, channel_data_payload, packet_hash, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     channel_data_type, channel_data_payload, packet_hash, created_at,
+                     arrival_seq)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        COALESCE(?, (SELECT COALESCE(MAX(COALESCE(arrival_seq, id)), 0) + 1
+                                     FROM companion_messages WHERE companion_hash = ?)))
                     """,
-                    (
-                        companion_hash,
-                        sender_key,
-                        msg.get("txt_type", 0),
-                        msg.get("timestamp", 0),
-                        msg.get("text", ""),
-                        int(msg.get("is_channel", False)),
-                        msg.get("channel_idx", 0),
-                        msg.get("path_len", 0),
-                        sender_prefix,
-                        float(msg.get("snr") or 0.0),
-                        int(msg.get("rssi") or 0),
-                        int(msg.get("channel_data_type") or 0),
-                        bytes(msg.get("channel_data_payload") or b""),
-                        packet_hash,
-                        time.time(),
-                    ),
+                    (*values, companion_hash),
                 )
                 inserted = cursor.rowcount > 0
                 if not inserted:
+                    retained = False
+                    if duplicate_is_retained and packet_hash is not None:
+                        retained = self._companion_message_retained(
+                            conn,
+                            companion_hash,
+                            packet_hash,
+                            (
+                                sender_key,
+                                txt_type,
+                                timestamp,
+                                text,
+                                is_channel,
+                                channel_idx,
+                                path_len,
+                                sender_prefix,
+                                channel_data_type,
+                                channel_data_payload,
+                            ),
+                        )
                     conn.execute("RELEASE SAVEPOINT companion_message_push")
                     conn.commit()
-                    return False
+                    return retained
                 if max_messages is not None:
                     last_id = cursor.lastrowid
                     count = conn.execute(
@@ -4229,17 +4423,15 @@ class SQLiteHandler:
                     ).fetchone()[0]
                     excess = count - max_messages
                     if excess > 0:
-                        # Eviction is ordered by id (an AUTOINCREMENT rowid, so
-                        # insertion order) rather than created_at, keeping the
-                        # policy immune to backwards clock steps. The incoming
-                        # row is excluded so it is never evicted to make room
-                        # for itself.
+                        # Use admission order even when a retry persists an
+                        # older message after a newer one. The incoming channel
+                        # row participates in the same retention order.
                         evictable = conn.execute(
                             """
                             SELECT COUNT(*) FROM companion_messages
-                            WHERE companion_hash = ? AND is_channel = 1 AND id != ?
+                            WHERE companion_hash = ? AND is_channel = 1
                             """,
-                            (companion_hash, last_id),
+                            (companion_hash,),
                         ).fetchone()[0]
                         if evictable < excess:
                             # Not enough channel rows to make room without
@@ -4255,18 +4447,43 @@ class SQLiteHandler:
                             DELETE FROM companion_messages
                             WHERE id IN (
                                 SELECT id FROM companion_messages
-                                WHERE companion_hash = ? AND is_channel = 1 AND id != ?
-                                ORDER BY id ASC LIMIT ?
+                                WHERE companion_hash = ? AND is_channel = 1
+                                ORDER BY COALESCE(arrival_seq, id) ASC, id ASC LIMIT ?
                             )
                             """,
-                            (companion_hash, last_id, excess),
+                            (companion_hash, excess),
                         )
+                        if (
+                            conn.execute(
+                                "SELECT 1 FROM companion_messages WHERE id = ?", (last_id,)
+                            ).fetchone()
+                            is None
+                        ):
+                            # The incoming row was itself outside retention.
+                            # Do not claim durable ownership of that message.
+                            conn.execute("ROLLBACK TO SAVEPOINT companion_message_push")
+                            conn.execute("RELEASE SAVEPOINT companion_message_push")
+                            conn.commit()
+                            return False
                 conn.execute("RELEASE SAVEPOINT companion_message_push")
                 conn.commit()
                 return True
         except Exception as e:
             logger.error(f"Failed to push companion message: {e}")
             return False
+
+    @staticmethod
+    def _companion_message_from_row(row: sqlite3.Row) -> Dict:
+        """Decode a ``companion_messages`` row into the message dict shape."""
+        msg = dict(row)
+        msg.pop("id", None)
+        prefix = msg.get("sender_prefix") or ""
+        msg["sender_prefix"] = bytes.fromhex(prefix) if isinstance(prefix, str) else bytes(prefix)
+        msg["snr"] = float(msg.get("snr") or 0.0)
+        msg["rssi"] = int(msg.get("rssi") or 0)
+        msg["channel_data_type"] = int(msg.get("channel_data_type") or 0)
+        msg["channel_data_payload"] = bytes(msg.get("channel_data_payload") or b"")
+        return msg
 
     def companion_pop_message(self, companion_hash: str) -> Optional[Dict]:
         """Remove and return the oldest message from the companion's queue."""
@@ -4279,22 +4496,307 @@ class SQLiteHandler:
                            path_len, sender_prefix, snr, rssi, channel_data_type,
                            channel_data_payload
                     FROM companion_messages WHERE companion_hash = ?
-                    ORDER BY id ASC LIMIT 1
+                    ORDER BY COALESCE(arrival_seq, id) ASC LIMIT 1
                 """,
                     (companion_hash,),
                 )
                 row = cursor.fetchone()
                 if not row:
                     return None
-                msg = dict(row)
-                msg["sender_prefix"] = bytes.fromhex(msg.get("sender_prefix") or "")
-                msg["snr"] = float(msg.get("snr") or 0.0)
-                msg["rssi"] = int(msg.get("rssi") or 0)
-                msg["channel_data_type"] = int(msg.get("channel_data_type") or 0)
-                msg["channel_data_payload"] = bytes(msg.get("channel_data_payload") or b"")
-                conn.execute("DELETE FROM companion_messages WHERE id = ?", (msg["id"],))
+                msg = self._companion_message_from_row(row)
+                conn.execute("DELETE FROM companion_messages WHERE id = ?", (row["id"],))
                 conn.commit()
-                return {k: v for k, v in msg.items() if k != "id"}
+                return msg
         except Exception as e:
             logger.error(f"Failed to pop companion message: {e}")
             return None
+
+    def companion_max_arrival_seq(
+        self, companion_hash: str, busy_timeout_ms: Optional[int] = None
+    ) -> Optional[int]:
+        """Return the highest arrival number outstanding for a companion.
+
+        Rows written before the arrival_seq migration have no number; their id
+        (insertion order, which is their arrival order) stands in for one. The
+        frame server seeds its arrival counter above this value after a
+        restart, so new arrivals always sort behind the backlog that is
+        already persisted.
+
+        Returns None when the read fails, so the caller can degrade instead of
+        silently reordering against an unknown backlog.
+        """
+        try:
+            with self._connect(busy_timeout_ms) as conn:
+                row = conn.execute(
+                    """
+                    SELECT MAX(COALESCE(arrival_seq, id)) FROM companion_messages
+                    WHERE companion_hash = ?
+                """,
+                    (companion_hash,),
+                ).fetchone()
+                if row and row[0] is not None:
+                    return int(row[0])
+                return 0
+        except Exception:
+            logger.error(
+                f"Failed to read companion arrival sequence for {companion_hash}", exc_info=True
+            )
+            return None
+
+    def companion_peek_message(
+        self, companion_hash: str, busy_timeout_ms: Optional[int] = None
+    ) -> Optional[tuple[int, Dict]]:
+        """Return the oldest queued message *without* removing it.
+
+        Returns ``(row_id, message)`` so the caller can delete exactly that
+        row once the message has really been handed to the client, or ``None``
+        when the queue is empty. The message dict carries ``arrival_seq``;
+        a row stored without an arrival number reports its row id instead,
+        because the row order is its arrival order.
+
+        The oldest message is the lowest arrival number, not the lowest row
+        id: a persist retried after a locked store lands its row when the
+        lock lifts, so row ids follow insert time while ``arrival_seq``
+        preserves the true arrival order.
+
+        Raises when the read fails, so the caller can fall back rather than
+        treat a locked or broken store as "no messages".
+        """
+        try:
+            with self._connect(busy_timeout_ms) as conn:
+                conn.row_factory = sqlite3.Row
+                cursor = conn.execute(
+                    """
+                    SELECT id, sender_key, txt_type, timestamp, text, is_channel, channel_idx,
+                           path_len, sender_prefix, snr, rssi, channel_data_type,
+                           channel_data_payload, packet_hash, created_at, arrival_seq
+                    FROM companion_messages WHERE companion_hash = ?
+                    ORDER BY COALESCE(arrival_seq, id) ASC LIMIT 1
+                """,
+                    (companion_hash,),
+                )
+                row = cursor.fetchone()
+                if not row:
+                    return None
+                msg = self._companion_message_from_row(row)
+                msg["stored_sender_prefix"] = row["sender_prefix"]
+                msg["stored_radio_fields"] = {
+                    key: row[key]
+                    for key in ("snr", "rssi", "channel_data_type", "channel_data_payload")
+                }
+                msg["stored_arrival_seq"] = row["arrival_seq"]
+                msg["arrival_seq"] = (
+                    int(row["arrival_seq"]) if row["arrival_seq"] is not None else int(row["id"])
+                )
+                return int(row["id"]), msg
+        except Exception:
+            logger.error(f"Failed to peek companion message for {companion_hash}", exc_info=True)
+            raise
+
+    @staticmethod
+    def _companion_message_retained(
+        conn: sqlite3.Connection,
+        companion_hash: str,
+        packet_hash: Optional[str],
+        identity: tuple,
+    ) -> bool:
+        # A hash selects a candidate, not its identity. Channel path length
+        # is reception metadata, not part of the datagram identity.
+        return (
+            conn.execute(
+                """
+                SELECT 1 FROM companion_messages
+                WHERE companion_hash = ? AND packet_hash IS ?
+                  AND sender_key IS ? AND txt_type IS ?
+                  AND timestamp IS ? AND text IS ?
+                  AND is_channel IS ? AND channel_idx IS ?
+                  AND (path_len IS ? OR is_channel = 1)
+                  AND COALESCE(sender_prefix, '') IS ?
+                  AND COALESCE(channel_data_type, 0) IS ?
+                  AND COALESCE(channel_data_payload, X'') IS ?
+                """,
+                (companion_hash, packet_hash, *identity),
+            ).fetchone()
+            is not None
+        )
+
+    def companion_restore_message(
+        self, companion_hash: str, row_id: int, msg: Dict, busy_timeout_ms: int
+    ) -> bool:
+        """Undo retirement without applying new-message retention or eviction."""
+        packet_hash = msg["packet_hash"]
+        sender_prefix = (
+            msg["stored_sender_prefix"]
+            if "stored_sender_prefix" in msg
+            else msg["sender_prefix"].hex()
+        )
+        raw = msg.get("stored_radio_fields", msg)
+        try:
+            with self._connect(busy_timeout_ms) as conn:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO companion_messages
+                    (id, companion_hash, sender_key, txt_type, timestamp, text,
+                     is_channel, channel_idx, path_len, sender_prefix, snr, rssi,
+                     channel_data_type, channel_data_payload, packet_hash,
+                     created_at, arrival_seq)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT DO NOTHING
+                    """,
+                    (
+                        row_id,
+                        companion_hash,
+                        msg["sender_key"],
+                        msg["txt_type"],
+                        msg["timestamp"],
+                        msg["text"],
+                        msg["is_channel"],
+                        msg["channel_idx"],
+                        msg["path_len"],
+                        sender_prefix,
+                        raw["snr"],
+                        raw["rssi"],
+                        raw["channel_data_type"],
+                        raw["channel_data_payload"],
+                        packet_hash,
+                        msg["created_at"],
+                        msg["stored_arrival_seq"],
+                    ),
+                )
+                if cursor.rowcount:
+                    retained = True
+                else:
+                    # A restored row must match the original storage values,
+                    # including NULLs and the original admission position.
+                    retained = (
+                        conn.execute(
+                            """
+                        SELECT 1 FROM companion_messages
+                        WHERE id = ? AND companion_hash = ? AND sender_key IS ?
+                          AND txt_type IS ? AND timestamp IS ? AND text IS ?
+                          AND is_channel IS ? AND channel_idx IS ? AND path_len IS ?
+                          AND sender_prefix IS ? AND snr IS ? AND rssi IS ?
+                          AND channel_data_type IS ? AND channel_data_payload IS ?
+                          AND packet_hash IS ? AND created_at IS ? AND arrival_seq IS ?
+                        """,
+                            (
+                                row_id,
+                                companion_hash,
+                                msg["sender_key"],
+                                msg["txt_type"],
+                                msg["timestamp"],
+                                msg["text"],
+                                msg["is_channel"],
+                                msg["channel_idx"],
+                                msg["path_len"],
+                                sender_prefix,
+                                raw["snr"],
+                                raw["rssi"],
+                                raw["channel_data_type"],
+                                raw["channel_data_payload"],
+                                packet_hash,
+                                msg["created_at"],
+                                msg["stored_arrival_seq"],
+                            ),
+                        ).fetchone()
+                        is not None
+                    )
+                if retained:
+                    conn.execute(
+                        "DELETE FROM companion_retirements WHERE id = ? AND companion_hash = ?",
+                        (row_id, companion_hash),
+                    )
+                return retained
+        except sqlite3.Error as exc:
+            logger.debug("Failed to restore companion row %s: %s", row_id, exc)
+            return False
+
+    def companion_stage_retirement(
+        self, companion_hash: str, message_id: int, busy_timeout_ms: int
+    ) -> bool:
+        """Atomically move a locally admitted row into durable recovery storage."""
+        try:
+            with self._connect(busy_timeout_ms) as conn:
+                cursor = conn.execute(
+                    f"INSERT INTO companion_retirements ({self._RETIREMENT_COLUMNS}) "  # nosec B608
+                    f"SELECT {self._RETIREMENT_COLUMNS} FROM companion_messages "
+                    "WHERE id = ? AND companion_hash = ?",
+                    (message_id, companion_hash),
+                )
+                if cursor.rowcount != 1:
+                    return False
+                cursor = conn.execute(
+                    "DELETE FROM companion_messages WHERE id = ? AND companion_hash = ?",
+                    (message_id, companion_hash),
+                )
+                if cursor.rowcount != 1:
+                    raise RuntimeError("staged companion retirement lost its source row")
+                return True
+        except Exception:
+            logger.warning("Failed to stage companion retirement", exc_info=True)
+            return False
+
+    def companion_finalize_retirement(
+        self, companion_hash: str, message_id: int, busy_timeout_ms: int
+    ) -> bool:
+        """Retire recovery ownership after the admitting client remains current."""
+        try:
+            with self._connect(busy_timeout_ms) as conn:
+                cursor = conn.execute(
+                    "DELETE FROM companion_retirements WHERE id = ? AND companion_hash = ?",
+                    (message_id, companion_hash),
+                )
+                return cursor.rowcount == 1
+        except sqlite3.Error:
+            logger.warning("Failed to finalize companion retirement", exc_info=True)
+            return False
+
+    def companion_recover_retirements(self, companion_hash: str, busy_timeout_ms: int) -> None:
+        """Recover unfinalized rows before accepting new admission numbers.
+
+        A conflicting row is a startup failure, not permission to erase the
+        recovery record. Recovery can replay an already transmitted frame;
+        the companion protocol has no peer receipt to prove otherwise.
+        """
+        with self._connect(busy_timeout_ms) as conn:
+            if (
+                conn.execute(
+                    "SELECT 1 FROM companion_retirements WHERE companion_hash = ? LIMIT 1",
+                    (companion_hash,),
+                ).fetchone()
+                is None
+            ):
+                return
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                f"INSERT INTO companion_messages ({self._RETIREMENT_COLUMNS}) "  # nosec B608
+                f"SELECT {self._RETIREMENT_COLUMNS} FROM companion_retirements "
+                "WHERE companion_hash = ? ORDER BY id",
+                (companion_hash,),
+            )
+            conn.execute(
+                "DELETE FROM companion_retirements WHERE companion_hash = ?", (companion_hash,)
+            )
+
+    def companion_delete_message(
+        self,
+        companion_hash: str,
+        message_id: int,
+        busy_timeout_ms: Optional[int] = None,
+    ) -> bool:
+        """Delete one queued message by row id.
+
+        Returns True when a row was removed, False when the row was already
+        gone (or the delete failed).
+        """
+        try:
+            with self._connect(busy_timeout_ms) as conn:
+                cursor = conn.execute(
+                    "DELETE FROM companion_messages WHERE id = ? AND companion_hash = ?",
+                    (message_id, companion_hash),
+                )
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            logger.error(f"Failed to delete companion message: {e}")
+            return False

@@ -12,10 +12,11 @@ import threading
 import time
 import uuid
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
 from .manifest import PluginManifest, read_archive_member, ui_subtree, validate_archive_limits
 from .storage import PluginPaths, PluginStorage, write_release_asset
@@ -30,6 +31,10 @@ INSTALL_OUTPUT_MAX_BYTES = 64 * 1024
 CRASH_WINDOW_SECONDS = 60.0
 CRASH_MAX_EXITS = 5
 LOG_MAX_BYTES = 5 * 1024 * 1024  # rotate simply by truncating when oversized
+
+
+class PluginStartRefused(RuntimeError):
+    """A managed shutdown has closed process admission."""
 
 
 class PluginState(str, Enum):
@@ -74,6 +79,12 @@ class PluginRuntime:
         self._run = run_factory or self._run_install_command
         self.on_output: Optional[Callable[[str], None]] = None
         self._lock = threading.RLock()
+        # The process registry can be fenced and signalled even while a
+        # lifecycle worker holds the runtime lock during environment setup.
+        self._process_lock = threading.Lock()
+        self._shutdown_requested = False
+        self._shutdown_deadline: float | None = None
+        self._installers: dict[int, ProcessHandle] = {}
         self._handles: dict[str, ProcessHandle] = {}
         self._runtime_state: dict[str, PluginState] = {}
         self._crash_times: dict[str, deque[float]] = {}
@@ -243,15 +254,18 @@ class PluginRuntime:
     def _run_install_command(self, cmd, *, timeout, **kwargs):
         """Drain output into bounded memory and kill the entire installer group."""
         # Callers construct Python/venv/pip argv; installing trusted wheels is intentional.
-        proc = subprocess.Popen(  # nosec B603
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            start_new_session=(os.name == "posix"),
-        )
-        handle = ProcessHandle(
-            "installer", proc, None, process_group=proc.pid if os.name == "posix" else None
-        )
+        with self._process_lock:
+            self._require_start_admission()
+            proc = subprocess.Popen(  # nosec B603
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=(os.name == "posix"),
+            )
+            handle = ProcessHandle(
+                "installer", proc, None, process_group=proc.pid if os.name == "posix" else None
+            )
+            self._installers[proc.pid] = handle
         output = bytearray()
         pending = bytearray()
 
@@ -276,11 +290,34 @@ class PluginRuntime:
         reader = threading.Thread(target=drain, name="plugin-install-output", daemon=True)
         reader.start()
         try:
-            proc.wait(timeout=timeout)
+            command_deadline = time.monotonic() + timeout
+            while True:
+                self._require_start_admission()
+                wait = self._deadline_seconds(0.1, command_deadline)
+                try:
+                    proc.wait(timeout=wait)
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= command_deadline:
+                        raise
         finally:
-            self._signal_handle(handle, signal.SIGKILL)
-            proc.wait(timeout=PROCESS_KILL_TIMEOUT_SECONDS)
-            reader.join(timeout=PROCESS_KILL_TIMEOUT_SECONDS)
+            with self._process_lock:
+                signalled = self._signal_handle(handle, signal.SIGKILL)
+            try:
+                proc.wait(
+                    timeout=self._deadline_seconds(
+                        PROCESS_KILL_TIMEOUT_SECONDS, self._shutdown_deadline
+                    )
+                )
+                if signalled:
+                    with self._process_lock:
+                        del self._installers[proc.pid]
+            finally:
+                reader.join(
+                    timeout=self._deadline_seconds(
+                        PROCESS_KILL_TIMEOUT_SECONDS, self._shutdown_deadline
+                    )
+                )
         return subprocess.CompletedProcess(
             cmd, proc.returncode, output.decode("utf-8", errors="replace"), ""
         )
@@ -561,8 +598,20 @@ class PluginRuntime:
                     return PluginState.RUNNING
             return self._runtime_state.get(plugin_id, PluginState.STOPPED)
 
+    def begin_shutdown(self, *, deadline: float | None = None) -> None:
+        """Retire process admission, including requests already preparing to start."""
+        if deadline is not None and self._shutdown_deadline is None:
+            self._shutdown_deadline = deadline
+        self._shutdown_requested = True
+
+    def _require_start_admission(self) -> None:
+        if self._shutdown_requested:
+            raise PluginStartRefused("plugin manager is shutting down")
+
     def start(self, plugin_id: str) -> PluginState:
+        self._require_start_admission()
         with self._lock:
+            self._require_start_admission()
             state = self.storage.read_state(plugin_id)
             if state is None:
                 raise KeyError(f"plugin not installed: {plugin_id}")
@@ -604,27 +653,39 @@ class PluginRuntime:
             env["OPENHOP_PLUGIN_DATA"] = str(paths.data_dir)
 
             try:
-                proc = self._popen(
-                    [str(exe)],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    env=env,
-                    cwd=str(paths.data_dir),
-                    shell=False,
-                    start_new_session=(os.name == "posix"),
-                )
+                with self._process_lock:
+                    self._require_start_admission()
+                    proc = self._popen(
+                        [str(exe)],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        env=env,
+                        cwd=str(paths.data_dir),
+                        shell=False,
+                        start_new_session=(os.name == "posix"),
+                    )
+                    handle = ProcessHandle(
+                        plugin_id=plugin_id,
+                        process=proc,
+                        log_fp=log_fp,
+                        process_group=proc.pid if os.name == "posix" else None,
+                    )
+                    self._handles[plugin_id] = handle
+                    if self._shutdown_requested:
+                        # Popen may have crossed the cutoff while establishing
+                        # the process. Register before signalling so the drain
+                        # can still verify and reap it.
+                        self._signal_handle(handle, signal.SIGKILL)
+                        raise PluginStartRefused("plugin manager is shutting down")
+            except PluginStartRefused:
+                log_fp.close()
+                self._runtime_state[plugin_id] = PluginState.STOPPED
+                raise
             except Exception:
                 log_fp.close()
                 self._runtime_state[plugin_id] = PluginState.FAILED
                 raise
 
-            self._handles[plugin_id] = ProcessHandle(
-                plugin_id=plugin_id,
-                process=proc,
-                log_fp=log_fp,
-                process_group=proc.pid if os.name == "posix" else None,
-            )
-            handle = self._handles[plugin_id]
             handle.log_thread = threading.Thread(
                 target=self._drain_plugin_log,
                 args=(handle,),
@@ -654,8 +715,73 @@ class PluginRuntime:
         except (OSError, ValueError):
             logger.debug("Plugin log stream closed for %s", handle.plugin_id)
 
-    def stop(self, plugin_id: str, *, mark_disabled: bool = False) -> PluginState:
-        with self._lock:
+    def running_plugin_ids(self, *, lock_wait: Optional[float] = None) -> list[str]:
+        """Plugin ids with a live process handle."""
+        with self._runtime_lock(lock_wait):
+            return list(self._handles)
+
+    @contextmanager
+    def _runtime_lock(self, wait: Optional[float]) -> Iterator[None]:
+        """Hold the runtime lock, optionally bounded for shutdown callers.
+
+        ``None`` keeps the ordinary unbounded acquisition. A bounded caller
+        that times out raises instead of spending the shutdown budget
+        waiting on a restart that still holds the lock.
+        """
+        if wait is None:
+            with self._lock:
+                yield
+            return
+        if not self._lock.acquire(timeout=max(0.0, float(wait))):
+            logger.warning(
+                "Stop budget elapsed waiting for the plugin runtime lock; "
+                "a restart is still in flight and the stop is skipped"
+            )
+            raise RuntimeError("plugin runtime lock busy; stop skipped")
+        try:
+            yield
+        finally:
+            self._lock.release()
+
+    @staticmethod
+    def _bounded_wait(wait: float | None, deadline: float | None) -> float | None:
+        """Cap one wait at the caller's monotonic deadline, when given.
+
+        ``None`` keeps the caller's own bound for stops that pass no
+        deadline; a bounded stop gets the smaller of its allowance and what
+        the deadline still has left.
+        """
+        if deadline is None:
+            return wait
+        left = max(0.0, float(deadline) - time.monotonic())
+        if wait is None:
+            return left
+        return min(max(0.0, float(wait)), left)
+
+    @staticmethod
+    def _deadline_seconds(cap: float, deadline: float | None) -> float:
+        """A fixed wait cap, reduced to what the caller's deadline has left."""
+        if deadline is None:
+            return cap
+        return min(cap, max(0.0, float(deadline) - time.monotonic()))
+
+    def stop(
+        self,
+        plugin_id: str,
+        *,
+        mark_disabled: bool = False,
+        timeout: float | None = None,
+        lock_wait: float | None = None,
+        deadline: float | None = None,
+    ) -> PluginState:
+        # One stop shares its lock allowance across both acquisitions: the
+        # SIGTERM grace between them must not reset the bounded caller's
+        # budget. ``deadline`` additionally caps every wait — both lock
+        # acquisitions, the SIGTERM grace, the SIGKILL reap and the
+        # log-thread join — at one monotonic instant, so a caller draining
+        # several plugins can bound the whole sequence.
+        entered = time.monotonic()
+        with self._runtime_lock(self._bounded_wait(lock_wait, deadline)):
             handle = self._handles.get(plugin_id)
             self._runtime_state[plugin_id] = (
                 PluginState.DISABLED if mark_disabled else PluginState.STOPPING
@@ -667,18 +793,46 @@ class PluginRuntime:
                 return self._runtime_state[plugin_id]
 
         # Keep the group identity captured at spawn even if the leader exited.
-        self._terminate_handle(handle)
+        if not self._terminate_handle(handle, timeout=timeout, deadline=deadline):
+            raise RuntimeError("plugin process could not be reaped")
 
-        with self._lock:
-            self._cleanup_handle(plugin_id)
+        second_wait = (
+            None if lock_wait is None else max(0.0, float(lock_wait) - (time.monotonic() - entered))
+        )
+        with self._runtime_lock(self._bounded_wait(second_wait, deadline)):
+            self._cleanup_handle(plugin_id, deadline=deadline)
             self._runtime_state[plugin_id] = (
                 PluginState.DISABLED if mark_disabled else PluginState.STOPPED
             )
             logger.info("Stopped plugin %s", plugin_id)
             return self._runtime_state[plugin_id]
 
+    def kill_remaining_plugins(self, *, deadline: float) -> bool:
+        """Signal every registered group after a managed drain, without the runtime lock."""
+        if not self._process_lock.acquire(timeout=self._deadline_seconds(float("inf"), deadline)):
+            logger.error("Plugin process creation did not settle by the shutdown deadline")
+            return False
+        try:
+            handles = [*self._handles.values(), *self._installers.values()]
+            clean = True
+            for handle in handles:
+                logger.warning("Escalating shutdown for plugin %s", handle.plugin_id)
+                if self._signal_handle(handle, signal.SIGKILL) is False:
+                    clean = False
+        finally:
+            self._process_lock.release()
+        for handle in handles:
+            try:
+                handle.process.wait(
+                    timeout=self._deadline_seconds(PROCESS_KILL_TIMEOUT_SECONDS, deadline)
+                )
+            except subprocess.TimeoutExpired:
+                logger.error("Plugin %s did not reap by the shutdown deadline", handle.plugin_id)
+                clean = False
+        return clean
+
     @staticmethod
-    def _signal_handle(handle: ProcessHandle, sig: int) -> None:
+    def _signal_handle(handle: ProcessHandle, sig: int) -> bool:
         group = handle.process_group
         if group is not None:
             # Never signal the manager's own group or a non-positive group ID.
@@ -686,18 +840,31 @@ class PluginRuntime:
                 raise RuntimeError("refusing to signal unsafe plugin process group")
             try:
                 os.killpg(group, sig)
-            except (PermissionError, ProcessLookupError):
+            except ProcessLookupError:
                 pass
+            except PermissionError:
+                logger.error("Could not signal plugin group for %s", handle.plugin_id)
+                return False
         elif handle.process.poll() is None:
             if sig == signal.SIGKILL:
                 handle.process.kill()
             else:
                 handle.process.send_signal(sig)
+        return True
 
-    def _terminate_handle(self, handle: ProcessHandle) -> None:
+    def _terminate_handle(
+        self,
+        handle: ProcessHandle,
+        *,
+        timeout: float | None = None,
+        deadline: float | None = None,
+    ) -> bool:
         self._signal_handle(handle, signal.SIGTERM)
-        deadline = time.monotonic() + self.stop_timeout
-        while time.monotonic() < deadline:
+        grace = self.stop_timeout if timeout is None else max(0.0, float(timeout))
+        if deadline is not None:
+            grace = min(grace, max(0.0, float(deadline) - time.monotonic()))
+        grace_deadline = time.monotonic() + grace
+        while time.monotonic() < grace_deadline:
             handle.process.poll()  # reap the leader, but do not equate it to the group
             if handle.process_group is None:
                 if handle.process.poll() is not None:
@@ -707,30 +874,50 @@ class PluginRuntime:
                     os.killpg(handle.process_group, 0)
                 except (PermissionError, ProcessLookupError):
                     break
-            time.sleep(0.05)
-        self._signal_handle(handle, signal.SIGKILL)
+            time.sleep(min(0.05, max(0.0, grace_deadline - time.monotonic())))
+        if self._signal_handle(handle, signal.SIGKILL) is False:
+            return False
+        reap_wait = self._deadline_seconds(PROCESS_KILL_TIMEOUT_SECONDS, deadline)
         try:
-            handle.process.wait(timeout=PROCESS_KILL_TIMEOUT_SECONDS)
+            handle.process.wait(timeout=reap_wait)
         except subprocess.TimeoutExpired:
             logger.warning("Plugin %s did not reap after SIGKILL", handle.plugin_id)
+            return False
+        return True
 
     def restart(self, plugin_id: str) -> PluginState:
         self.stop(plugin_id)
         return self.start(plugin_id)
 
-    def _cleanup_handle(self, plugin_id: str) -> None:
-        handle = self._handles.pop(plugin_id, None)
-        if handle is None:
-            return
-        # Crash supervision also owns descendants left behind by an exited leader.
-        self._signal_handle(handle, signal.SIGKILL)
+    def _cleanup_handle(self, plugin_id: str, *, deadline: float | None = None) -> None:
+        wait = self._bounded_wait(None, deadline)
+        acquired = (
+            self._process_lock.acquire()
+            if wait is None
+            else self._process_lock.acquire(timeout=wait)
+        )
+        if not acquired:
+            # The final sweep still owns this handle. A pending process
+            # creation must not turn a bounded stop into an unbounded wait.
+            raise RuntimeError("plugin process registry busy; cleanup skipped")
+        try:
+            handle = self._handles.get(plugin_id)
+            if handle is None:
+                return
+            # Keep the group visible until any remaining descendants have a kill signal.
+            if self._signal_handle(handle, signal.SIGKILL) is False:
+                raise RuntimeError("plugin process group could not be stopped")
+            del self._handles[plugin_id]
+        finally:
+            self._process_lock.release()
         try:
             if handle.process.poll() is not None:
                 self._exit_codes[plugin_id] = handle.process.returncode
         except Exception as exc:
             logger.debug("Could not record exit status for %s: %s", plugin_id, exc)
         if handle.log_thread is not None:
-            handle.log_thread.join(timeout=PROCESS_KILL_TIMEOUT_SECONDS)
+            join_wait = self._deadline_seconds(PROCESS_KILL_TIMEOUT_SECONDS, deadline)
+            handle.log_thread.join(timeout=join_wait)
         try:
             handle.log_fp.close()
         except Exception as exc:
@@ -760,12 +947,13 @@ class PluginRuntime:
         )
         self._supervise_thread.start()
 
-    def stop_supervisor(self) -> None:
+    def stop_supervisor(self, *, deadline: float | None = None) -> None:
         self._supervise_stop.set()
         thread = self._supervise_thread
         if thread and thread.is_alive():
-            thread.join(timeout=2)
-        self._supervise_thread = None
+            thread.join(timeout=self._deadline_seconds(2, deadline))
+        if thread is None or not thread.is_alive():
+            self._supervise_thread = None
 
     def _supervise_loop(self) -> None:
         while not self._supervise_stop.wait(0.5):
@@ -813,10 +1001,23 @@ class PluginRuntime:
                     self._runtime_state[plugin_id] = PluginState.FAILED
                     continue
 
+                if self._supervise_stop.is_set():
+                    # A supervisor that has been told to stop admits no
+                    # restarts: leave the plugin the way an expected stop
+                    # leaves it. The drain stops it like any other plugin.
+                    self._runtime_state[plugin_id] = PluginState.STOPPED
+                    logger.info(
+                        "Supervisor stopping; skipped restart of crashed plugin %s",
+                        plugin_id,
+                    )
+                    continue
+
                 # Restart
                 try:
                     self._runtime_state[plugin_id] = PluginState.STOPPED
                     self.start(plugin_id)
+                except PluginStartRefused:
+                    self._runtime_state[plugin_id] = PluginState.STOPPED
                 except Exception as exc:
                     logger.error("Failed to restart plugin %s: %s", plugin_id, exc)
                     self._runtime_state[plugin_id] = PluginState.FAILED

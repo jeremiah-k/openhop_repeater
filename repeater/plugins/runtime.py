@@ -890,7 +890,17 @@ class PluginRuntime:
         return self.start(plugin_id)
 
     def _cleanup_handle(self, plugin_id: str, *, deadline: float | None = None) -> None:
-        with self._process_lock:
+        wait = self._bounded_wait(None, deadline)
+        acquired = (
+            self._process_lock.acquire()
+            if wait is None
+            else self._process_lock.acquire(timeout=wait)
+        )
+        if not acquired:
+            # The final sweep still owns this handle. A pending process
+            # creation must not turn a bounded stop into an unbounded wait.
+            raise RuntimeError("plugin process registry busy; cleanup skipped")
+        try:
             handle = self._handles.get(plugin_id)
             if handle is None:
                 return
@@ -898,6 +908,8 @@ class PluginRuntime:
             if self._signal_handle(handle, signal.SIGKILL) is False:
                 raise RuntimeError("plugin process group could not be stopped")
             del self._handles[plugin_id]
+        finally:
+            self._process_lock.release()
         try:
             if handle.process.poll() is not None:
                 self._exit_codes[plugin_id] = handle.process.returncode

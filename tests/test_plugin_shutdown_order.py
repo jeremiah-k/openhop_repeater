@@ -292,6 +292,22 @@ def test_restart_at_the_deadline_cannot_push_the_drain_past_the_grant(
         )
 
 
+def test_stop_leaves_registry_ownership_when_cleanup_lock_exceeds_deadline(tmp_path, fake_clock):
+    _, runtime, procs = _drain_runtime(tmp_path, ["openhop.demo"])
+    runtime._process_lock = _RestartHeldLock(fake_clock, busy_until=10.0)
+    handle = runtime._handles["openhop.demo"]
+
+    try:
+        with pytest.raises(RuntimeError, match="plugin process registry busy"):
+            runtime.stop("openhop.demo", timeout=0, deadline=3.0)
+
+        assert fake_clock.monotonic() == 3.0
+        assert runtime._handles["openhop.demo"] is handle
+        assert procs[0].signals == [signal.SIGTERM, signal.SIGKILL]
+    finally:
+        handle.log_fp.close()
+
+
 def test_each_stop_is_sized_from_the_budget_remaining(tmp_path: Path, fake_clock):
     """The grace of a stop equals what remained when that stop started.
 

@@ -57,7 +57,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e .[dev]
+          python -m pip install -e .[dev] setuptools
           python -m pip install --no-deps --force-reinstall "openhop_core @ git+https://github.com/jeremiah-k/openhop_core.git@7eb2b9ea44de6ae2b7a02993a93e75d7cb8c49a6"
 
       - name: Run tests

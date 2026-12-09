@@ -442,7 +442,7 @@ repeater warns when the declared deadline is shorter than the budget it
 needs, caps each container wait against the declared outer grant and reduces
 per-plugin grace accordingly. An undersized grant is not a cleanup guarantee. Raise the matching outer timeout as well:
 Compose `stop_grace_period`, the systemd `TimeoutStopSec` of the manager unit
-and the repeater unit, and the HA add-on's `OPENHOP_ADDON_STOP_TIMEOUT`. The
+and the repeater unit, and the HA add-on's `stop_timeout` option. The
 HA Supervisor has an outer lifecycle budget of its own that must also be
 qualified. Installations that do not enable the managed shutdown policy keep
 their existing timeouts and defaults.

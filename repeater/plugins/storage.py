@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -340,6 +341,12 @@ class PluginStorage:
         except FileNotFoundError:
             return {}
         except OSError as exc:
+            # O_NOFOLLOW on the final component refuses a symlink with ELOOP,
+            # while a symlinked directory component refuses with ENOTDIR.
+            if exc.errno == errno.ELOOP:
+                raise ValueError("plugin runtime.json must not be a symlink") from exc
+            if exc.errno == errno.ENOTDIR:
+                raise ValueError("plugin runtime.json path component is not a directory") from exc
             raise ValueError("invalid plugin runtime.json") from exc
         try:
             with os.fdopen(fd, "rb") as stream:

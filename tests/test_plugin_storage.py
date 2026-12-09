@@ -95,7 +95,7 @@ def test_runtime_file_has_a_bounded_regular_file_contract(tmp_path):
     path.unlink()
     path.symlink_to(tmp_path / "other")
     (tmp_path / "other").write_text('{"private": true}')
-    with pytest.raises(ValueError, match="invalid"):
+    with pytest.raises(ValueError, match="must not be a symlink"):
         storage.read_runtime(plugin_id)
     path.unlink()
     os.mkfifo(path)
@@ -113,7 +113,7 @@ def test_runtime_read_refuses_a_symlinked_data_directory(tmp_path):
     (outside / "runtime.json").write_text('{"ok": true}')
     paths.data_dir.rmdir()
     paths.data_dir.symlink_to(outside)
-    with pytest.raises(ValueError, match="invalid"):
+    with pytest.raises(ValueError, match="not a directory"):
         storage.read_runtime(plugin_id)
 
 
@@ -129,7 +129,7 @@ def test_runtime_read_refuses_a_symlinked_plugin_directory(tmp_path):
     (outside / "data" / "runtime.json").write_text('{"ok": true}')
     shutil.rmtree(paths.plugin_dir)
     paths.plugin_dir.symlink_to(outside)
-    with pytest.raises(ValueError, match="invalid"):
+    with pytest.raises(ValueError, match="not a directory"):
         storage.read_runtime(plugin_id)
 
 
@@ -168,7 +168,7 @@ def test_runtime_refuses_replaced_storage_root(tmp_path):
     relocated = tmp_path / "relocated"
     storage.root.rename(relocated)
     storage.root.symlink_to(relocated, target_is_directory=True)
-    with pytest.raises(ValueError, match="invalid plugin runtime.json"):
+    with pytest.raises(ValueError, match="not a directory"):
         storage.read_runtime("openhop.demo")
 
 

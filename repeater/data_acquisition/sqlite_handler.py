@@ -6509,7 +6509,6 @@ class SQLiteHandler:
             logger.error(f"Failed to load companion message history: {e}")
             return None
 
-
     def companion_max_arrival_seq(
         self, companion_hash: str, busy_timeout_ms: Optional[int] = None
     ) -> Optional[int]:

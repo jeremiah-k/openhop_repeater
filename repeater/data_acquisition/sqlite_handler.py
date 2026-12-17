@@ -1567,6 +1567,18 @@ class SQLiteHandler:
                     )
                 """
                 )
+                # A migrations table created by an older version carries only
+                # (id, migration_name); every bookkeeping insert below writes
+                # applied_at, so add the column before the chain runs instead
+                # of failing the strict migration wrapper on the legacy shape.
+                migration_columns = [
+                    column[1] for column in conn.execute("PRAGMA table_info(migrations)")
+                ]
+                if "applied_at" not in migration_columns:
+                    conn.execute(
+                        "ALTER TABLE migrations ADD COLUMN applied_at REAL NOT NULL DEFAULT 0"
+                    )
+                    logger.info("Added applied_at column to migrations table")
 
                 # Migration 1: Add zero_hop column to adverts table
                 migration_name = "add_zero_hop_to_adverts"

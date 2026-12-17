@@ -135,9 +135,7 @@ async def test_a_frame_sync_does_not_remove_history(db):
     bridge.on_message_event(fs._on_message_event)
     # The persistence hook runs only for an admitted, numbered queue entry;
     # a raw event without one is refused as an unnumbered persistence event.
-    entry = QueuedMessage(
-        sender_key=b"\x11" * 32, timestamp=1, text="hello", path_len=0
-    )
+    entry = QueuedMessage(sender_key=b"\x11" * 32, timestamp=1, text="hello", path_len=0)
     bridge.message_queue.push(entry)
     event = MessageEvent(
         b"\x11" * 32,

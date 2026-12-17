@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from repeater.plugins.container_supervisor import ContainerSupervisor
 from repeater.plugins.manager import PluginManager
 from repeater.plugins.shutdown_policy import (
     MANAGER_STOP_TIMEOUT_ENV,
@@ -192,6 +193,35 @@ def test_undeclared_outer_deadline_is_reported(caplog):
     with caplog.at_level("WARNING"):
         check_outer_deadline(90, scope="container shutdown", environ={})
     assert "at least 90s" in caplog.text
+
+
+# --- ordered shutdown behaviour --------------------------------------------
+
+
+def test_ordered_shutdown_waits_for_manager_before_signalling_repeater():
+    events = []
+    supervisor = ContainerSupervisor(
+        "/tmp/config.yaml",
+        manager_enabled=True,
+        stop_plugins_first=True,
+        shutdown_timeout=40,
+        signal_process_group=lambda process, sig: events.append(("signal", process.pid, sig)),
+    )
+    supervisor.manager_process = SimpleNamespace(
+        pid=101, wait=lambda timeout: events.append(("wait", 101, timeout))
+    )
+    supervisor.repeater_process = SimpleNamespace(
+        pid=102, wait=lambda timeout: events.append(("wait", 102, timeout))
+    )
+    supervisor.request_shutdown(signal.SIGTERM)
+    assert events == []  # signal handler requests, normal context waits
+    supervisor._finish()
+    assert events == [
+        ("signal", 101, signal.SIGTERM),
+        ("wait", 101, 40),
+        ("signal", 102, signal.SIGTERM),
+        ("wait", 102, 40),
+    ]
 
 
 def test_manager_stops_crash_supervision_before_any_plugin():

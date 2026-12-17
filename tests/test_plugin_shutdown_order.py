@@ -23,6 +23,7 @@ import pytest
 
 from repeater.plugins import manager as manager_module
 from repeater.plugins import runtime as runtime_module
+from repeater.plugins.container_supervisor import ContainerSupervisor
 from repeater.plugins.manager import PluginManager
 from repeater.plugins.manifest import PluginManifest, RuntimeSpec
 from repeater.plugins.runtime import PluginRuntime
@@ -511,4 +512,22 @@ def test_ipc_worker_join_is_capped_by_remaining_grant(tmp_path, monkeypatch):
     waits = [worker.join.call_args.kwargs["timeout"] for worker in (first, second)]
     assert sorted(waits) == [0.0, 0.5]
     assert clock.monotonic() == 9.0
+
+
+def test_container_reports_failed_manager_drain_and_still_stops_repeater():
+    from types import SimpleNamespace
+
+    events = []
+    manager = SimpleNamespace(pid=101, poll=lambda: None, wait=lambda timeout: 1)
+    repeater = SimpleNamespace(pid=102, poll=lambda: 0, wait=lambda timeout: 0)
+    procs = iter((manager, repeater))
+    supervisor = ContainerSupervisor(
+        "test.yaml",
+        manager_enabled=True,
+        popen_factory=lambda *args, **kwargs: next(procs),
+        signal_process_group=lambda process, sig: events.append((process.pid, sig)),
+        stop_plugins_first=True,
+    )
+    assert supervisor.run() == 1
+    assert events == [(101, signal.SIGTERM), (102, signal.SIGTERM)]
 

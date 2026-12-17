@@ -158,7 +158,7 @@ class PluginIPCServer:
         self._thread.start()
         logger.info("Plugin manager IPC listening on %s", self.socket_path)
 
-    def stop(self) -> None:
+    def stop(self, *, deadline: float | None = None) -> None:
         self._stop.set()
         sock = self._sock
         self._sock = None
@@ -169,13 +169,16 @@ class PluginIPCServer:
                 pass
         thread = self._thread
         if thread and thread.is_alive():
-            thread.join(timeout=3)
+            accept_wait = 3 if deadline is None else min(3, max(0.0, deadline - time.monotonic()))
+            thread.join(timeout=accept_wait)
         self._thread = None
-        deadline = time.monotonic() + 3
+        worker_deadline = time.monotonic() + 3
+        if deadline is not None:
+            worker_deadline = min(worker_deadline, deadline)
         with self._workers_lock:
             workers = list(self._workers)
         for worker in workers:
-            worker.join(timeout=max(0, deadline - time.monotonic()))
+            worker.join(timeout=max(0, worker_deadline - time.monotonic()))
         if self.socket_path.exists():
             try:
                 self.socket_path.unlink()
@@ -196,6 +199,9 @@ class PluginIPCServer:
                 if self._stop.is_set():
                     break
                 continue
+            if self._stop.is_set():
+                conn.close()
+                break
             if not self._slots.acquire(blocking=False):
                 # No unbounded executor queue; a saturated transport rejects immediately.
                 try:
@@ -235,6 +241,8 @@ class PluginIPCServer:
             if not isinstance(request, dict):
                 raise PluginIPCError("request must be a JSON object", 400)
             req_id = request.get("id")
+            if self._stop.is_set():
+                raise PluginIPCError("plugin manager is shutting down", 503)
             op = request.get("op")
             if not isinstance(op, str) or op not in self._handlers:
                 raise PluginIPCError(f"unknown op: {op!r}", 400)

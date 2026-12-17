@@ -18,6 +18,18 @@ from typing import Any, Optional
 from .ipc import PluginIPCServer
 from .manager import PluginManager
 from .runtime import PluginRuntime
+from .shutdown_policy import (
+    MANAGER_STOP_TIMEOUT_ENV,
+    STOP_TIMEOUT_ENV,
+    advertised_stop_timeout_seconds,
+    check_container_budget,
+    check_stop_grant,
+    effective_stop_budget,
+    granted_manager_stop_timeout_seconds,
+    managed_shutdown_configured,
+    required_container_timeout,
+    shutdown_policy,
+)
 from .storage import (
     PluginStorage,
     resolve_catalogue_url,
@@ -90,16 +102,54 @@ def main(argv: Optional[list[str]] = None) -> int:
     else:
         socket_path = resolve_plugin_socket_path(config)
 
+    try:
+        policy = shutdown_policy(config)
+    except ValueError as exc:
+        logger.error("Invalid plugin shutdown policy: %s", exc)
+        return 2
     storage = PluginStorage(plugins_root)
-    runtime = PluginRuntime(storage)
-    manager = PluginManager(storage, runtime, catalogue_url=resolve_catalogue_url(config))
+    runtime = PluginRuntime(storage, stop_timeout=policy.stop_timeout_seconds)
+    # The deployment owns the outer deadline; the manager may not spend more
+    # on the drain than the deadline it is actually granted.
+    manager_grant = granted_manager_stop_timeout_seconds()
+    granted = manager_grant
+    if granted is None:
+        granted = advertised_stop_timeout_seconds()
+    managed_shutdown = managed_shutdown_configured(config)
+    manager = PluginManager(
+        storage,
+        runtime,
+        catalogue_url=resolve_catalogue_url(config),
+        shutdown_policy=policy if managed_shutdown else None,
+        granted_stop_seconds=granted,
+    )
     server = PluginIPCServer(socket_path, manager)
+    if managed_shutdown:
+        # The manager drains the enabled service plugins sequentially and then
+        # exits; the deployment must allow for that drain.
+        enabled_count = len(storage.list_enabled_service_plugin_ids())
+        check_stop_grant(
+            required_container_timeout(enabled_count, policy.stop_timeout_seconds),
+            granted,
+            scope="plugin manager drain",
+            variable=MANAGER_STOP_TIMEOUT_ENV if manager_grant is not None else STOP_TIMEOUT_ENV,
+        )
+        # The enabled count changes before shutdown, so an underfunded
+        # container wait is reported rather than refused.
+        check_container_budget(policy, enabled_count)
 
-    stop = {"flag": False}
+    drain_deadline: float | None = None
+    stop_requested = False
 
     def _handle_signal(signum, frame):  # noqa: ARG001
+        nonlocal drain_deadline, stop_requested
+        if stop_requested:
+            return
+        stop_requested = True
+        if managed_shutdown:
+            drain_deadline = time.monotonic() + effective_stop_budget(policy, granted)
+            runtime.begin_shutdown(deadline=drain_deadline)
         logger.info("Signal %s received, shutting down", signum)
-        stop["flag"] = True
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
@@ -109,24 +159,27 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     logger.info("Plugin root: %s", plugins_root)
     logger.info("IPC socket: %s", socket_path)
-    manager.start()
-    server.start()
-
+    drained = False
     try:
-        while not stop["flag"]:
+        if not stop_requested:
+            manager.start()
+        if not stop_requested:
+            server.start()
+        while not stop_requested:
             time.sleep(0.5)
     finally:
+        if managed_shutdown and drain_deadline is None:
+            drain_deadline = time.monotonic() + effective_stop_budget(policy, granted)
+        if managed_shutdown:
+            runtime.begin_shutdown(deadline=drain_deadline)
         logger.info("Stopping plugin manager")
         try:
-            server.stop()
+            server.stop(deadline=drain_deadline)
         except Exception as exc:
             logger.debug("IPC stop: %s", exc)
-        try:
-            manager.stop_all()
-        except Exception as exc:
-            logger.debug("manager stop_all: %s", exc)
+        drained = manager.stop_all(deadline=drain_deadline)
 
-    return 0
+    return 0 if drained else 1
 
 
 if __name__ == "__main__":

@@ -530,4 +530,3 @@ def test_container_reports_failed_manager_drain_and_still_stops_repeater():
     )
     assert supervisor.run() == 1
     assert events == [(101, signal.SIGTERM), (102, signal.SIGTERM)]
-

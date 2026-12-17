@@ -1,5 +1,8 @@
 import json
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -14,7 +17,7 @@ from repeater.plugins.manager import (
     PluginManager,
     PluginManagerError,
 )
-from repeater.plugins.runtime import PluginRuntime
+from repeater.plugins.runtime import PluginRuntime, PluginStartRefused
 from repeater.plugins.storage import PluginStorage
 from repeater.web.plugin_endpoints import PluginAPIEndpoints
 
@@ -37,6 +40,25 @@ def test_runtime_hands_each_output_line_to_the_listener(tmp_path: Path):
         runtime._run_install_command([sys.executable, "-c", "print('ok')"], timeout=30).returncode
         == 0
     )
+
+
+def test_managed_shutdown_ends_an_active_environment_command(tmp_path: Path):
+    runtime = PluginRuntime(PluginStorage(tmp_path / "plugins"))
+    ready = threading.Event()
+    runtime.on_output = lambda _: ready.set()
+    script = "import time; print('ready', flush=True); time.sleep(20)"
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        task = executor.submit(
+            runtime._run_install_command, [sys.executable, "-c", script], timeout=5
+        )
+        assert ready.wait(3)
+        with runtime._process_lock:
+            (handle,) = runtime._installers.values()
+        runtime.begin_shutdown(deadline=time.monotonic() + 2)
+        with pytest.raises(PluginStartRefused):
+            task.result(timeout=2)
+    assert handle.process.poll() is not None
+    assert runtime._installers == {}
 
 
 def test_progress_log_is_bounded_and_pages_by_cursor():

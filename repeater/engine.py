@@ -269,6 +269,7 @@ class RepeaterHandler(BaseHandler):
         self.pending_tx_count = 0
 
         # Storage collector for persistent packet logging
+        self.storage_initialization_failed = False
         try:
             local_identity = dispatcher.local_identity if dispatcher else None
             self.storage = StorageCollector(config, local_identity, repeater_handler=self)
@@ -276,6 +277,7 @@ class RepeaterHandler(BaseHandler):
         except Exception as e:
             logger.error(f"Failed to initialize StorageCollector: {e}")
             self.storage = None
+            self.storage_initialization_failed = True
 
         # Initialize background timer tracking
         self.last_noise_measurement = time.time()

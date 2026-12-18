@@ -32,6 +32,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install pre-commit
           python -m pip install -e '.[dev,mcp]' setuptools
+          python -m pip install --no-deps --force-reinstall "openhop_core @ git+https://github.com/jeremiah-k/openhop_core.git@6507bbc3607b6bfa8560c8520f7e53bc6c57b2ca"
 
       - name: Require selected MCP SDK contract
         run: python -m pytest -q tests/test_mcp_dependency_contract.py
@@ -60,6 +61,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e '.[dev,mcp]'
+          python -m pip install --no-deps --force-reinstall "openhop_core @ git+https://github.com/jeremiah-k/openhop_core.git@6507bbc3607b6bfa8560c8520f7e53bc6c57b2ca"
 
       - name: Require selected MCP SDK contract
         run: python -m pytest -q tests/test_mcp_dependency_contract.py
@@ -136,6 +138,9 @@ jobs:
 
       - name: Install wheel
         run: python -m pip install dist/*.whl
+
+      - name: Install openhop_core from source
+        run: python -m pip install --no-deps --force-reinstall "openhop_core @ git+https://github.com/jeremiah-k/openhop_core.git@6507bbc3607b6bfa8560c8520f7e53bc6c57b2ca"
 
       - name: Verify installed package
         run: |
